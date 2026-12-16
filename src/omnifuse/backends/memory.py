@@ -30,6 +30,7 @@ from ..settings import DEFAULT_LEXICAL_B, DEFAULT_LEXICAL_K1, DEFAULT_TITLE_WEIG
 from .._compact_mutable import CompactMutableBM25
 from .._compact_mutable_fielded import CompactMutableBM25F
 from .._compact_postings import CompactPostingsSnapshot
+from .._dense import DenseRows
 from ..text import (
     _IDF_POW,
     BM25,
@@ -274,13 +275,6 @@ class InMemoryGraph:
         self.__dict__.update(restored)
 
 
-def _cosine(a: list[float], b: list[float]) -> float:
-    dot = sum(x * y for x, y in zip(a, b))
-    na = math.sqrt(sum(x * x for x in a)) or 1e-9
-    nb = math.sqrt(sum(y * y for y in b)) or 1e-9
-    return dot / (na * nb)
-
-
 _minmax = minmax  # public home is omnifuse.fusion.minmax
 
 
@@ -310,6 +304,7 @@ class InMemoryVector:
     ):
         self.chunks = chunks
         self._ix: dict[str, int] | None = None
+        self._dense_rows: DenseRows | None = None
         self.embedder = embedder
         self.lexical_weight, self.dense_weight, self._pool = (
             lexical_weight,
@@ -412,14 +407,12 @@ class InMemoryVector:
             self._lexical_index()
 
     def _dense_ranked(self, query: str, limit: int) -> list[tuple[int, float]]:
-        q = self.embedder(query)  # type: ignore[misc]
-        scored = [
-            (i, _cosine(q, c.embedding))
-            for i, c in enumerate(self.chunks)
-            if c.embedding
-        ]
-        scored.sort(key=lambda x: -x[1])
-        return scored[:limit]
+        rows = self._dense_rows
+        if rows is None:
+            rows = self._dense_rows = DenseRows(
+                (i, c.embedding) for i, c in enumerate(self.chunks)
+            )
+        return rows.ranked(self.embedder(query), limit)  # type: ignore[misc]
 
     def search(self, query: str, *, limit: int = 20) -> list[tuple[Chunk, float]]:
         if self._dense and self._lexical:
@@ -518,6 +511,7 @@ class InMemoryVector:
         """(Re)bind the query embedder — e.g. after loading a persisted index, where the
         callable could not be serialized. Re-derives whether dense retrieval is usable."""
         self.embedder = embedder
+        self._dense_rows = None
         self._dense = (
             embedder is not None
             and bool(self.chunks)
@@ -529,6 +523,7 @@ class InMemoryVector:
         state.pop("_lock", None)
         state["embedder"] = None  # a model/closure is not portable; re-attach on load
         state["_dense"] = False
+        state.pop("_dense_rows", None)  # made again from the chunks, which are kept
         index = state.get("_bm25")
         if isinstance(index, CompactPostingsSnapshot):
             state["_bm25"] = _pack_static_lexical(index)
@@ -538,6 +533,7 @@ class InMemoryVector:
         restored = dict(state)
         restored.pop("_by_id", None)
         restored.setdefault("_ix", None)
+        restored["_dense_rows"] = None
         restored["_bm25"] = _unpack_static_lexical(restored.get("_bm25"))
         restored.setdefault("_bm25", None)
         restored.setdefault("_title_weight", _TITLE_WEIGHT)
@@ -851,6 +847,9 @@ class MutableInMemoryVector(InMemoryVector):
     score ties retain full-rebuild insertion order without renumbering corpus postings.
     """
 
+    # the corpus revision the embeddings were last made ready at, and these; never persisted
+    _dense_at: tuple[int, DenseRows] | None = None
+
     def __init__(
         self,
         chunks: Iterable[Chunk],
@@ -1054,14 +1053,15 @@ class MutableInMemoryVector(InMemoryVector):
             yield self._revision
 
     def _dense_ranked(self, query: str, limit: int) -> list[tuple[int, float]]:
-        vector = self.embedder(query)  # type: ignore[misc]
-        scored = [
-            (slot, _cosine(vector, chunk.embedding))
-            for slot, chunk in self._chunks.items()
-            if chunk.embedding
-        ]
-        scored.sort(key=lambda item: (-item[1], item[0]))
-        return scored[:limit]
+        held = self._dense_at
+        if held is None or held[0] != self._revision:
+            held = self._dense_at = (
+                self._revision,
+                DenseRows(
+                    (slot, self._chunks[slot].embedding) for slot in sorted(self._chunks)
+                ),
+            )
+        return held[1].ranked(self.embedder(query), limit)  # type: ignore[misc]
 
     def search(self, query: str, *, limit: int = 20) -> list[tuple[Chunk, float]]:
         with self._lock:

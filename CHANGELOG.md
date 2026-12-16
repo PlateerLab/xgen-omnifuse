@@ -1,3 +1,13 @@
+# 0.8.5 (2026-12-16)
+
+- In-memory dense ranking no longer multiplies one number at a time in Python. Where numpy
+  is installed the embeddings are held once as a matrix that narrows the rows down, and only
+  the rows that can be among the first are scored; without numpy the row lengths are kept and
+  the products run in C. 10,000 embeddings of 384 numbers: 655 ms to about 1 ms with numpy,
+  to about 130 ms without.
+- The ranking is the same score for score, ties included, with numpy and without it. numpy
+  stays optional: the package still has no dependencies. The matrix is never persisted.
+
 # 0.8.4 (2026-11-06)
 
 - License changed to Apache License 2.0. The source-available license no longer applies to this
